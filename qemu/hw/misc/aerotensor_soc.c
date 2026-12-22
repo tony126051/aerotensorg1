@@ -1,6 +1,8 @@
 #include "qemu/osdep.h"
+#include "qemu/log.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "qemu/module.h"
 #include "sysemu/dma.h"
 #include "exec/address-spaces.h"
@@ -19,6 +21,7 @@ typedef struct {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     qemu_irq irq[16]; // 映射至 GIC SPI 64 ~ 79
+    uint64_t addr;    // MMIO base address assigned by the machine
 
     uint32_t group_cfg;
     uint32_t status_mask;
@@ -92,6 +95,13 @@ static void aerotensor_write(void *opaque, hwaddr offset, uint64_t value, unsign
         case REG_HBU_REDUCE_LEN:
             s->reduce_len = value;
             break;
+        default:
+            // NPU tile registers are not modelled yet, but logging proves the
+            // access reached this device instead of the PCIe MMIO hole.
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "aerotensor-soc: write offset=0x%" HWADDR_PRIx
+                          " value=0x%" PRIx64 "\n", offset, value);
+            break;
     }
 }
 
@@ -114,11 +124,32 @@ static void aerotensor_soc_init(Object *obj) {
     }
 }
 
+static void aerotensor_soc_realize(DeviceState *dev, Error **errp) {
+    AeroTensorSoCState *s = AEROTENSOR_SOC(dev);
+    if (s->addr) {
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, s->addr);
+    }
+}
+
+static Property aerotensor_soc_properties[] = {
+    DEFINE_PROP_UINT64("addr", AeroTensorSoCState, addr, 0),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
+static void aerotensor_soc_class_init(ObjectClass *klass, void *data) {
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    // Allow -device aerotensor-soc on machines such as virt.
+    dc->user_creatable = true;
+    dc->realize = aerotensor_soc_realize;
+    device_class_set_props(dc, aerotensor_soc_properties);
+}
+
 static const TypeInfo aerotensor_soc_info = {
     .name          = TYPE_AEROTENSOR_SOC,
     .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(AeroTensorSoCState),
     .instance_init = aerotensor_soc_init,
+    .class_init    = aerotensor_soc_class_init,
 };
 
 static void aerotensor_soc_register_types(void) {
