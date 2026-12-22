@@ -1,7 +1,11 @@
 #![no_std]
 #![no_main]
 
-use core::panic::PanicInfo;
+// Pull in axstd (and through it axruntime/_start); the demo otherwise only
+// uses axcompute, and the linker would garbage-collect the entry point.
+#[cfg(feature = "axstd")]
+extern crate axstd;
+
 use axcompute::tensor::{DataType, Tensor};
 use axcompute::ops::MatMul;
 
@@ -39,7 +43,7 @@ pub extern "C" fn main() {
 
     uart_log("\n[SUCCESS] AI GEMM Demo Completed Successfully!\n");
     uart_log("==================================================\n");
-    qemu_poweroff();
+    // Returning from main lets ArceOS shut the machine down cleanly.
 }
 
 unsafe fn run_gemm_demo() {
@@ -86,34 +90,12 @@ unsafe fn run_gemm_demo() {
 }
 
 fn uart_log(s: &str) {
-    #[cfg(target_os = "none")]
-    for b in s.bytes() {
-        unsafe {
-            core::ptr::write_volatile(0x0900_0000 as *mut u8, b);
-        }
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        let _ = s;
-    }
+    // Use the ArceOS console: direct writes to the PL011 physical address
+    // fault once the kernel runs from the high-half address space.
+    #[cfg(feature = "axstd")]
+    axstd::print!("{}", s);
+    #[cfg(not(feature = "axstd"))]
+    let _ = s;
 }
 
-fn qemu_poweroff() {
-    #[cfg(target_os = "none")]
-    unsafe {
-        // QEMU virt arm64 PSCI / syscon poweroff
-        core::ptr::write_volatile(0x0900_0000 as *mut u8, b'\n');
-        core::ptr::write_volatile(0x0800_0000 as *mut u32, 0);
-    }
-}
-
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    uart_log("\n[KERNEL PANIC] AI-GEMM Demonstration encountered an error.\n");
-    loop {
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            core::arch::asm!("wfe", options(nomem, nostack));
-        }
-    }
-}
+// The panic handler comes from axruntime (pulled in via axstd).
