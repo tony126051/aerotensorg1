@@ -28,13 +28,27 @@ typedef struct {
     uint32_t reduce_cmd;
     uint64_t reduce_src_pa;
     uint64_t reduce_len;
+    uint32_t irq_level_mask; // tiles whose IRQ line is asserted
 } AeroTensorSoCState;
+
+// Drive the IRQ lines from irq_level_mask. The lines stay asserted until the
+// guest acknowledges by reading the status register (level-triggered SPIs
+// would otherwise lose a short pulse).
+static void aerotensor_update_irqs(AeroTensorSoCState *s) {
+    for (int i = 0; i < 16; i++) {
+        qemu_set_irq(s->irq[i], (s->irq_level_mask >> i) & 1);
+    }
+}
 
 static uint64_t aerotensor_read(void *opaque, hwaddr offset, unsigned size) {
     AeroTensorSoCState *s = (AeroTensorSoCState *)opaque;
     switch (offset) {
         case REG_HBU_GROUP_CFG:     return s->group_cfg;
-        case REG_HBU_STATUS_MASK:   return s->status_mask;
+        case REG_HBU_STATUS_MASK:
+            // Reading the status register acknowledges the completion IRQs.
+            s->irq_level_mask = 0;
+            aerotensor_update_irqs(s);
+            return s->status_mask;
         case REG_HBU_REDUCE_CMD:    return s->reduce_cmd;
         case REG_HBU_REDUCE_SRC_PA: return s->reduce_src_pa;
         case REG_HBU_REDUCE_LEN:    return s->reduce_len;
@@ -74,9 +88,10 @@ static void aerotensor_write(void *opaque, hwaddr offset, uint64_t value, unsign
             uint8_t total_nodes = s->group_cfg & 0xFF;
             uint32_t complete_mask = (1 << total_nodes) - 1;
 
-            // 觸發硬體 SPI 中斷通知 CPU 核心
-            qemu_set_irq(s->irq[tile_id], 1);
-            qemu_set_irq(s->irq[tile_id], 0);
+            // Assert the tile IRQ; the guest acknowledges it by reading
+            // REG_HBU_STATUS_MASK.
+            s->irq_level_mask |= (1u << tile_id);
+            aerotensor_update_irqs(s);
 
             if (s->status_mask == complete_mask) {
                 aerotensor_execute_hardware_reduction(s);

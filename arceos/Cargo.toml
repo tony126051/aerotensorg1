@@ -36,6 +36,7 @@ members = [
     "examples/shell",
     "examples/kernel_integration_test",
     "examples/ai-gemm-demo",
+    "examples/ai-npu-irq-demo",
     "examples/ai-pipeline-demo",
     "examples/ai-board-demo",
     "examples/ai-llm-inference",
