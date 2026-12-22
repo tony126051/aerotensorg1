@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 use crate::device::{
     AeroTensorCQE, AeroTensorSQE, AeroTensorDevice, CQE_STATUS_PENDING, CQE_STATUS_SUCCESS,
-    FLAG_RELU, OP_MATMUL, OP_NOP,
+    FLAG_RELU, OP_MATMUL, OP_NOP, TILE_STATUS_DONE, TILE_STATUS_ERROR,
 };
 
 pub const DEFAULT_QUEUE_DEPTH: usize = 64;
@@ -17,6 +17,7 @@ pub struct CommandQueue {
     cq_head: AtomicU32,
     cq_tail: AtomicU32,
     depth: u32,
+    hw_ready: bool,
 }
 
 impl CommandQueue {
@@ -29,11 +30,12 @@ impl CommandQueue {
             cq_head: AtomicU32::new(0),
             cq_tail: AtomicU32::new(0),
             depth: DEFAULT_QUEUE_DEPTH as u32,
+            hw_ready: false,
         }
     }
 
     /// Submit a new work request (SQE) into the submission ring
-    pub fn push_sqe(&mut self, sqe: AeroTensorSQE) -> Result<u32, &'static str> {
+    pub fn push_sqe(&mut self, mut sqe: AeroTensorSQE) -> Result<u32, &'static str> {
         let current_tail = self.sq_tail.load(Ordering::Acquire);
         let current_head = self.sq_head.load(Ordering::Acquire);
 
@@ -42,12 +44,54 @@ impl CommandQueue {
             return Err("Submission Queue (SQ) is full");
         }
 
+        let hardware = AeroTensorDevice::is_hardware_present();
+        if hardware {
+            if !self.hw_ready {
+                unsafe {
+                    AeroTensorDevice::program_queue(
+                        AeroTensorDevice::to_phys(self.sq.as_ptr() as usize),
+                        AeroTensorDevice::to_phys(self.cq.as_ptr() as usize),
+                        self.depth,
+                    );
+                }
+                self.hw_ready = true;
+            }
+            // The device performs DMA and works on physical addresses.
+            sqe.src_a_pa = AeroTensorDevice::to_phys(sqe.src_a_pa as usize);
+            sqe.src_b_pa = AeroTensorDevice::to_phys(sqe.src_b_pa as usize);
+            sqe.dst_c_pa = AeroTensorDevice::to_phys(sqe.dst_c_pa as usize);
+        }
+
         self.sq[current_tail as usize] = sqe;
         self.sq_tail.store(next_tail, Ordering::Release);
 
         // Ring the hardware doorbell or schedule execution
         unsafe {
             AeroTensorDevice::ring_doorbell(sqe.tile_id, next_tail);
+        }
+
+        if hardware {
+            // Wait for the NPU to finish and publish its CQE.
+            let mut spins: u64 = 0;
+            loop {
+                let status = unsafe { AeroTensorDevice::read_status(sqe.tile_id) };
+                if status & TILE_STATUS_DONE != 0 {
+                    if status & TILE_STATUS_ERROR != 0 {
+                        return Err("AeroTensor NPU reported an error");
+                    }
+                    break;
+                }
+                spins += 1;
+                if spins > 100_000_000 {
+                    return Err("AeroTensor NPU timeout");
+                }
+                core::hint::spin_loop();
+            }
+
+            // The device wrote the CQE into cq[cq_tail]; publish it.
+            let cq_tail = self.cq_tail.load(Ordering::Acquire);
+            self.cq_tail.store((cq_tail + 1) % self.depth, Ordering::Release);
+            return Ok(current_tail);
         }
 
         // For software simulation or bare-metal emulator, execute in-flight

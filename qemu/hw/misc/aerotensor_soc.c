@@ -1,3 +1,28 @@
+/*
+ * AeroTensor-G1 SoC model: HBU (hardware barrier / reduction tree) and the
+ * NPU tile array with a working GEMM engine.
+ *
+ * Register map (device base, 2 MB):
+ *
+ *   HBU block
+ *     0x0000  GROUP_CFG       (rw) nodes participating in the barrier
+ *     0x0004  ARRIVE_PULSE    (w)  tile id arrives at the barrier
+ *     0x0008  STATUS_MASK     (r)  reading acknowledges completion IRQs
+ *     0x0010  REDUCE_CMD      (rw) bit 30 = done, bit 31 = start manually
+ *     0x0018  REDUCE_SRC_PA   (rw)
+ *     0x0020  REDUCE_LEN      (rw)
+ *     0x0100  SQ_BASE         (rw) submission queue physical address
+ *     0x0108  CQ_BASE         (rw) completion queue physical address
+ *     0x0110  QUEUE_DEPTH    (rw) ring size in entries
+ *     0x0118  DEVICE_MAGIC   (ro) AEROTENSOR_DEVICE_MAGIC when the device exists
+ *
+ *   Tile block (tile i at 0x100000 + i * 0x10000)
+ *     0x0004  DOORBELL       (w)  sq_tail after storing a new SQE
+ *     0x0008  STATUS         (r)  bit 0 = done, bit 1 = error
+ *
+ * The SQE/CQE layout mirrors arceos modules/axcompute/src/device.rs.
+ */
+
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "hw/sysbus.h"
@@ -17,10 +42,60 @@
 #define REG_HBU_REDUCE_SRC_PA   0x0018
 #define REG_HBU_REDUCE_LEN      0x0020
 
+#define REG_SQ_BASE             0x0100
+#define REG_CQ_BASE             0x0108
+#define REG_QUEUE_DEPTH         0x0110
+#define REG_DEVICE_MAGIC        0x0118
+
+#define AEROTENSOR_DEVICE_MAGIC 0x41544E31u /* "ATN1" */
+
+#define TILE_BLOCK_BASE         0x100000
+#define TILE_BLOCK_STRIDE       0x10000
+#define NUM_TILES               16
+#define REG_TILE_DOORBELL       0x0004
+#define REG_TILE_STATUS         0x0008
+
+#define TILE_STATUS_DONE        (1u << 0)
+#define TILE_STATUS_ERROR       (1u << 1)
+
+#define AXC_OP_MATMUL           1
+#define AXC_FLAG_RELU           (1u << 0)
+#define AXC_CQE_SUCCESS        0
+#define AXC_CQE_ERR_SHAPE      1
+#define AXC_CQE_ERR_ALIGN      2
+
+// Must match axcompute::device::AeroTensorSQE (64 bytes).
+typedef struct {
+    uint16_t opcode;
+    uint16_t flags;
+    uint8_t  tile_id;
+    uint8_t  reserved0[3];
+    uint64_t user_data;
+    uint64_t src_a_pa;
+    uint64_t src_b_pa;
+    uint64_t dst_c_pa;
+    uint32_t m;
+    uint32_t k;
+    uint32_t n;
+    uint32_t stride_a;
+    uint32_t stride_b;
+    uint32_t stride_c;
+} AeroTensorSQE;
+
+// Must match axcompute::device::AeroTensorCQE (16 bytes).
+typedef struct {
+    uint64_t user_data;
+    uint32_t status;
+    uint32_t cycle_count;
+} AeroTensorCQE;
+
+QEMU_BUILD_BUG_ON(sizeof(AeroTensorSQE) != 64);
+QEMU_BUILD_BUG_ON(sizeof(AeroTensorCQE) != 16);
+
 typedef struct {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
-    qemu_irq irq[16]; // 映射至 GIC SPI 64 ~ 79
+    qemu_irq irq[NUM_TILES];
     uint64_t addr;    // MMIO base address assigned by the machine
 
     uint32_t group_cfg;
@@ -29,19 +104,209 @@ typedef struct {
     uint64_t reduce_src_pa;
     uint64_t reduce_len;
     uint32_t irq_level_mask; // tiles whose IRQ line is asserted
+
+    uint64_t sq_base;
+    uint64_t cq_base;
+    uint32_t queue_depth;
+    uint32_t cq_prod;        // CQEs produced (index into the ring is cq_prod % depth)
+    uint32_t tile_status[NUM_TILES];
 } AeroTensorSoCState;
 
 // Drive the IRQ lines from irq_level_mask. The lines stay asserted until the
 // guest acknowledges by reading the status register (level-triggered SPIs
 // would otherwise lose a short pulse).
 static void aerotensor_update_irqs(AeroTensorSoCState *s) {
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < NUM_TILES; i++) {
         qemu_set_irq(s->irq[i], (s->irq_level_mask >> i) & 1);
     }
 }
 
+/* --- FP16 helpers (same semantics as axcompute's software path) ---------- */
+
+static float aerotensor_f16_to_f32(uint16_t h) {
+    uint32_t sign = (h >> 15) & 1;
+    uint32_t exp = (h >> 10) & 0x1F;
+    uint32_t mant = h & 0x3FF;
+    uint32_t bits;
+
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign << 31;
+        } else {
+            int e = 0;
+            while ((mant & 0x400) == 0) {
+                mant <<= 1;
+                e++;
+            }
+            mant &= 0x3FF;
+            bits = (sign << 31) | ((127 - 15 - e) << 23) | (mant << 13);
+        }
+    } else if (exp == 0x1F) {
+        bits = (sign << 31) | (0xFFu << 23) | (mant << 13);
+    } else {
+        bits = (sign << 31) | ((exp + 112) << 23) | (mant << 13);
+    }
+
+    union { uint32_t u; float f; } v = { .u = bits };
+    return v.f;
+}
+
+static uint16_t aerotensor_f32_to_f16(float f) {
+    union { float f; uint32_t u; } v = { .f = f };
+    uint32_t bits = v.u;
+    uint32_t sign = (bits >> 31) & 1;
+    int32_t exp = ((bits >> 23) & 0xFF) - 127 + 15;
+    uint32_t mant = bits & 0x7FFFFF;
+
+    if (((bits >> 23) & 0xFF) == 0xFF) {
+        return (uint16_t)((sign << 15) | (0x1F << 10) | (mant ? 0x200 : 0));
+    }
+    if (exp >= 31) {
+        return (uint16_t)((sign << 15) | (0x1F << 10));
+    }
+    if (exp <= 0) {
+        if (exp < -10) {
+            return (uint16_t)(sign << 15);
+        }
+        mant |= 0x800000;
+        return (uint16_t)((sign << 15) | (mant >> (14 - exp)));
+    }
+
+    uint32_t half_mant = mant >> 13;
+    uint32_t rem = mant & 0x1FFF;
+    if (rem > 0x1000 || (rem == 0x1000 && (half_mant & 1))) {
+        half_mant++;
+        if (half_mant == 0x400) {
+            half_mant = 0;
+            exp++;
+            if (exp >= 31) {
+                return (uint16_t)((sign << 15) | (0x1F << 10));
+            }
+        }
+    }
+    return (uint16_t)((sign << 15) | (exp << 10) | half_mant);
+}
+
+/* --- GEMM engine --------------------------------------------------------- */
+
+static uint32_t aerotensor_execute_matmul(const AeroTensorSQE *sqe) {
+    uint64_t m = sqe->m, k = sqe->k, n = sqe->n;
+    uint64_t sa = sqe->stride_a, sb = sqe->stride_b, sc = sqe->stride_c;
+
+    if (m == 0 || k == 0 || n == 0 || m > 4096 || n > 4096 || k > 4096 ||
+        sa < k || sb < n || sc < n) {
+        return AXC_CQE_ERR_SHAPE;
+    }
+    if (sqe->src_a_pa == 0 || sqe->src_b_pa == 0 || sqe->dst_c_pa == 0) {
+        return AXC_CQE_ERR_ALIGN;
+    }
+
+    uint64_t a_bytes = m * sa * sizeof(uint16_t);
+    uint64_t b_bytes = k * sb * sizeof(uint16_t);
+    uint64_t c_bytes = m * sc * sizeof(uint16_t);
+
+    uint16_t *a = g_malloc(a_bytes);
+    uint16_t *b = g_malloc(b_bytes);
+    uint16_t *c = g_malloc(c_bytes);
+    uint32_t status = AXC_CQE_SUCCESS;
+
+    if (dma_memory_read(&address_space_memory, sqe->src_a_pa, a, a_bytes,
+                        MEMTXATTRS_UNSPECIFIED) != MEMTX_OK ||
+        dma_memory_read(&address_space_memory, sqe->src_b_pa, b, b_bytes,
+                        MEMTXATTRS_UNSPECIFIED) != MEMTX_OK ||
+        dma_memory_read(&address_space_memory, sqe->dst_c_pa, c, c_bytes,
+                        MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        status = AXC_CQE_ERR_ALIGN;
+        goto out;
+    }
+
+    bool relu = (sqe->flags & AXC_FLAG_RELU) != 0;
+    for (uint64_t i = 0; i < m; i++) {
+        for (uint64_t j = 0; j < n; j++) {
+            float sum = 0.0f;
+            for (uint64_t p = 0; p < k; p++) {
+                sum += aerotensor_f16_to_f32(a[i * sa + p]) *
+                       aerotensor_f16_to_f32(b[p * sb + j]);
+            }
+            if (relu && sum < 0.0f) {
+                sum = 0.0f;
+            }
+            c[i * sc + j] = aerotensor_f32_to_f16(sum);
+        }
+    }
+
+    if (dma_memory_write(&address_space_memory, sqe->dst_c_pa, c, c_bytes,
+                         MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        status = AXC_CQE_ERR_ALIGN;
+    }
+
+out:
+    g_free(a);
+    g_free(b);
+    g_free(c);
+    return status;
+}
+
+static void aerotensor_handle_doorbell(AeroTensorSoCState *s, int tile,
+                                       uint32_t sq_tail) {
+    AeroTensorSQE sqe;
+    AeroTensorCQE cqe = { 0 };
+    uint32_t status = TILE_STATUS_ERROR;
+
+    if (!s->sq_base || !s->cq_base || s->queue_depth == 0) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "aerotensor: doorbell before queue setup\n");
+        s->tile_status[tile] = TILE_STATUS_ERROR | TILE_STATUS_DONE;
+        return;
+    }
+
+    uint32_t idx = (sq_tail + s->queue_depth - 1) % s->queue_depth;
+    if (dma_memory_read(&address_space_memory,
+                        s->sq_base + (uint64_t)idx * sizeof(sqe), &sqe,
+                        sizeof(sqe), MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR, "aerotensor: bad SQE address\n");
+        cqe.status = AXC_CQE_ERR_ALIGN;
+    } else {
+        cqe.user_data = sqe.user_data;
+        if (sqe.opcode == AXC_OP_MATMUL) {
+            cqe.status = aerotensor_execute_matmul(&sqe);
+            cqe.cycle_count = MAX(16, 2 * sqe.m * sqe.n * sqe.k / 64);
+        } else {
+            cqe.status = AXC_CQE_SUCCESS;
+            cqe.cycle_count = 1;
+        }
+        if (cqe.status == AXC_CQE_SUCCESS) {
+            status = TILE_STATUS_DONE;
+        }
+    }
+
+    if (dma_memory_write(&address_space_memory,
+                         s->cq_base + (uint64_t)(s->cq_prod % s->queue_depth) *
+                         sizeof(cqe), &cqe, sizeof(cqe),
+                         MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR, "aerotensor: bad CQE address\n");
+    }
+    s->cq_prod = (s->cq_prod + 1) % s->queue_depth;
+    s->tile_status[tile] = status;
+}
+
+/* --- MMIO ---------------------------------------------------------------- */
+
 static uint64_t aerotensor_read(void *opaque, hwaddr offset, unsigned size) {
     AeroTensorSoCState *s = (AeroTensorSoCState *)opaque;
+
+    if (offset >= TILE_BLOCK_BASE) {
+        int tile = (offset - TILE_BLOCK_BASE) / TILE_BLOCK_STRIDE;
+        hwaddr reg = offset & (TILE_BLOCK_STRIDE - 1);
+        if (tile >= NUM_TILES) {
+            return 0;
+        }
+        if (reg == REG_TILE_STATUS) {
+            return s->tile_status[tile];
+        }
+        return 0;
+    }
+
     switch (offset) {
         case REG_HBU_GROUP_CFG:     return s->group_cfg;
         case REG_HBU_STATUS_MASK:
@@ -52,7 +317,11 @@ static uint64_t aerotensor_read(void *opaque, hwaddr offset, unsigned size) {
         case REG_HBU_REDUCE_CMD:    return s->reduce_cmd;
         case REG_HBU_REDUCE_SRC_PA: return s->reduce_src_pa;
         case REG_HBU_REDUCE_LEN:    return s->reduce_len;
-        default:                    return 0;
+        case REG_SQ_BASE:          return s->sq_base;
+        case REG_CQ_BASE:          return s->cq_base;
+        case REG_QUEUE_DEPTH:      return s->queue_depth;
+        case REG_DEVICE_MAGIC:     return AEROTENSOR_DEVICE_MAGIC;
+        default:                   return 0;
     }
 }
 
@@ -78,6 +347,20 @@ static void aerotensor_execute_hardware_reduction(AeroTensorSoCState *s) {
 
 static void aerotensor_write(void *opaque, hwaddr offset, uint64_t value, unsigned size) {
     AeroTensorSoCState *s = (AeroTensorSoCState *)opaque;
+
+    if (offset >= TILE_BLOCK_BASE) {
+        int tile = (offset - TILE_BLOCK_BASE) / TILE_BLOCK_STRIDE;
+        hwaddr reg = offset & (TILE_BLOCK_STRIDE - 1);
+        if (tile >= NUM_TILES) {
+            return;
+        }
+        if (reg == REG_TILE_DOORBELL) {
+            s->tile_status[tile] = 0;
+            aerotensor_handle_doorbell(s, tile, (uint32_t)value);
+        }
+        return;
+    }
+
     switch (offset) {
         case REG_HBU_GROUP_CFG:
             s->group_cfg = (uint32_t)value;
@@ -110,9 +393,16 @@ static void aerotensor_write(void *opaque, hwaddr offset, uint64_t value, unsign
         case REG_HBU_REDUCE_LEN:
             s->reduce_len = value;
             break;
+        case REG_SQ_BASE:
+            s->sq_base = value;
+            break;
+        case REG_CQ_BASE:
+            s->cq_base = value;
+            break;
+        case REG_QUEUE_DEPTH:
+            s->queue_depth = (uint32_t)value;
+            break;
         default:
-            // NPU tile registers are not modelled yet, but logging proves the
-            // access reached this device instead of the PCIe MMIO hole.
             qemu_log_mask(LOG_GUEST_ERROR,
                           "aerotensor-soc: write offset=0x%" HWADDR_PRIx
                           " value=0x%" PRIx64 "\n", offset, value);
@@ -134,7 +424,7 @@ static void aerotensor_soc_init(Object *obj) {
     memory_region_init_io(&s->iomem, obj, &aerotensor_ops, s, "aerotensor-soc", 0x200000);
     sysbus_init_mmio(dev, &s->iomem);
 
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < NUM_TILES; i++) {
         sysbus_init_irq(dev, &s->irq[i]);
     }
 }

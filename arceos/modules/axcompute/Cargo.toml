@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 log = "0.4"
 kspin = "0.2"
+axhal = { workspace = true }
 axtensor_mem = { workspace = true }
 axtp = { workspace = true, optional = true }
 

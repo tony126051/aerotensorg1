@@ -9,6 +9,17 @@ pub const NPU_TILE_BASE: usize = 0xFFFF_0000_2010_0000;
 /// Stride between each NPU Tile (64KB)
 pub const TILE_STRIDE: usize = 0x0001_0000;
 
+// Global queue registers in the HBU block.
+pub const REG_SQ_BASE: usize = 0x0100;
+pub const REG_CQ_BASE: usize = 0x0108;
+pub const REG_QUEUE_DEPTH: usize = 0x0110;
+pub const REG_DEVICE_MAGIC: usize = 0x0118;
+pub const AEROTENSOR_DEVICE_MAGIC: u32 = 0x4154_4E31; // "ATN1"
+
+// Tile status bits.
+pub const TILE_STATUS_DONE: u32 = 1 << 0;
+pub const TILE_STATUS_ERROR: u32 = 1 << 1;
+
 // Opcodes supported by AeroTensor Accelerator
 pub const OP_NOP: u16 = 0;
 pub const OP_MATMUL: u16 = 1;
@@ -162,5 +173,41 @@ impl AeroTensorDevice {
             let _ = tile_id;
             0
         }
+    }
+
+    /// Whether a real AeroTensor NPU device is present (reads the magic
+    /// register). On platforms without the device the read returns ~0.
+    pub fn is_hardware_present() -> bool {
+        #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+        {
+            let magic = unsafe {
+                read_volatile((HBU_REG_BASE + REG_DEVICE_MAGIC) as *const u32)
+            };
+            magic == AEROTENSOR_DEVICE_MAGIC
+        }
+        #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
+
+    /// Program the submission/completion queue locations into the device.
+    pub unsafe fn program_queue(sq_pa: u64, cq_pa: u64, depth: u32) {
+        #[cfg(target_os = "none")]
+        {
+            write_volatile((HBU_REG_BASE + REG_SQ_BASE) as *mut u64, sq_pa);
+            write_volatile((HBU_REG_BASE + REG_CQ_BASE) as *mut u64, cq_pa);
+            write_volatile((HBU_REG_BASE + REG_QUEUE_DEPTH) as *mut u32, depth);
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = (sq_pa, cq_pa, depth);
+        }
+    }
+
+    /// Translate a kernel virtual address into the physical address the
+    /// device uses for DMA.
+    pub fn to_phys(addr: usize) -> u64 {
+        axhal::mem::virt_to_phys(axhal::mem::VirtAddr::from(addr)).as_usize() as u64
     }
 }

@@ -30,3 +30,8 @@ pub fn init() {
     // Reset or probe device
     log::info!("AeroTensor AI Compute Subsystem initialized.");
 }
+
+/// Whether the AeroTensor NPU device (not just the software model) is present.
+pub fn hardware_active() -> bool {
+    AeroTensorDevice::is_hardware_present()
+}

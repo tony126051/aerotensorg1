@@ -37,6 +37,12 @@ pub extern "C" fn main() {
     uart_log("  AeroTensor AI Native OS - Sub-millisecond GEMM  \n");
     uart_log("==================================================\n");
 
+    if axcompute::hardware_active() {
+        uart_log("[AI-OS] Compute path: AeroTensor hardware\n");
+    } else {
+        uart_log("[AI-OS] Compute path: software emulation\n");
+    }
+
     unsafe {
         run_gemm_demo();
     }
