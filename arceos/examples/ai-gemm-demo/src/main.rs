@@ -78,6 +78,7 @@ unsafe fn run_gemm_demo() {
     let cqe = job_handle.wait_complete();
 
     assert_eq!(cqe.status, 0, "CQE status must be success (0)");
+    axstd::println!("[AI-OS] Completion IRQs: {}", axcompute::completion_irq_count());
 
     uart_log("[AI-OS] Step 4: Validating output tensor (C = A x B)...\n");
     let c_slice: &[u16] = tensor_c.as_slice();

@@ -18,7 +18,8 @@
  *
  *   Tile block (tile i at 0x100000 + i * 0x10000)
  *     0x0004  DOORBELL       (w)  sq_tail after storing a new SQE
- *     0x0008  STATUS         (r)  bit 0 = done, bit 1 = error
+ *     0x0008  STATUS         (r)  bit 0 = done, bit 1 = error;
+ *                                 reading acknowledges the completion IRQ
  *
  * The SQE/CQE layout mirrors arceos modules/axcompute/src/device.rs.
  */
@@ -288,6 +289,10 @@ static void aerotensor_handle_doorbell(AeroTensorSoCState *s, int tile,
     }
     s->cq_prod = (s->cq_prod + 1) % s->queue_depth;
     s->tile_status[tile] = status;
+
+    // Notify the guest that a CQE is available; reading STATUS acknowledges.
+    s->irq_level_mask |= (1u << tile);
+    aerotensor_update_irqs(s);
 }
 
 /* --- MMIO ---------------------------------------------------------------- */
@@ -302,6 +307,9 @@ static uint64_t aerotensor_read(void *opaque, hwaddr offset, unsigned size) {
             return 0;
         }
         if (reg == REG_TILE_STATUS) {
+            // Reading the status acknowledges the completion IRQ.
+            s->irq_level_mask &= ~(1u << tile);
+            aerotensor_update_irqs(s);
             return s->tile_status[tile];
         }
         return 0;

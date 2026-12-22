@@ -1,12 +1,64 @@
 #![no_std]
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::device::{
     AeroTensorCQE, AeroTensorSQE, AeroTensorDevice, CQE_STATUS_PENDING, CQE_STATUS_SUCCESS,
-    FLAG_RELU, OP_MATMUL, OP_NOP, TILE_STATUS_DONE, TILE_STATUS_ERROR,
+    FLAG_RELU, NPU_IRQ_BASE, OP_MATMUL, OP_NOP, TILE_STATUS_DONE, TILE_STATUS_ERROR,
 };
 
 pub const DEFAULT_QUEUE_DEPTH: usize = 64;
+
+/// Number of CQEs published by the tile IRQ handlers (free-running).
+static CQ_PRODUCED: AtomicU32 = AtomicU32::new(0);
+static NPU_IRQS_READY: AtomicBool = AtomicBool::new(false);
+
+macro_rules! tile_irq_handler {
+    ($name:ident, $tile:expr) => {
+        fn $name() {
+            // Reading STATUS acknowledges the level-triggered IRQ.
+            unsafe { AeroTensorDevice::read_status($tile) };
+            CQ_PRODUCED.fetch_add(1, Ordering::Release);
+        }
+    };
+}
+
+tile_irq_handler!(npu_irq_0, 0);
+tile_irq_handler!(npu_irq_1, 1);
+tile_irq_handler!(npu_irq_2, 2);
+tile_irq_handler!(npu_irq_3, 3);
+tile_irq_handler!(npu_irq_4, 4);
+tile_irq_handler!(npu_irq_5, 5);
+tile_irq_handler!(npu_irq_6, 6);
+tile_irq_handler!(npu_irq_7, 7);
+tile_irq_handler!(npu_irq_8, 8);
+tile_irq_handler!(npu_irq_9, 9);
+tile_irq_handler!(npu_irq_10, 10);
+tile_irq_handler!(npu_irq_11, 11);
+tile_irq_handler!(npu_irq_12, 12);
+tile_irq_handler!(npu_irq_13, 13);
+tile_irq_handler!(npu_irq_14, 14);
+tile_irq_handler!(npu_irq_15, 15);
+
+static NPU_IRQ_HANDLERS: [fn(); 16] = [
+    npu_irq_0, npu_irq_1, npu_irq_2, npu_irq_3, npu_irq_4, npu_irq_5, npu_irq_6,
+    npu_irq_7, npu_irq_8, npu_irq_9, npu_irq_10, npu_irq_11, npu_irq_12,
+    npu_irq_13, npu_irq_14, npu_irq_15,
+];
+
+/// Register the tile IRQ handlers once (the build must enable `irq`).
+fn ensure_npu_irqs() {
+    if NPU_IRQS_READY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    for (tile, handler) in NPU_IRQ_HANDLERS.iter().enumerate() {
+        axhal::irq::register(NPU_IRQ_BASE + tile, *handler);
+    }
+}
+
+/// Number of completion interrupts handled so far.
+pub fn completion_irq_count() -> u32 {
+    CQ_PRODUCED.load(Ordering::Acquire)
+}
 
 /// High-Performance Ring Buffer for AeroTensor Submissions and Completions
 pub struct CommandQueue {
@@ -55,6 +107,7 @@ impl CommandQueue {
                     );
                 }
                 self.hw_ready = true;
+                ensure_npu_irqs();
             }
             // The device performs DMA and works on physical addresses.
             sqe.src_a_pa = AeroTensorDevice::to_phys(sqe.src_a_pa as usize);
@@ -71,26 +124,8 @@ impl CommandQueue {
         }
 
         if hardware {
-            // Wait for the NPU to finish and publish its CQE.
-            let mut spins: u64 = 0;
-            loop {
-                let status = unsafe { AeroTensorDevice::read_status(sqe.tile_id) };
-                if status & TILE_STATUS_DONE != 0 {
-                    if status & TILE_STATUS_ERROR != 0 {
-                        return Err("AeroTensor NPU reported an error");
-                    }
-                    break;
-                }
-                spins += 1;
-                if spins > 100_000_000 {
-                    return Err("AeroTensor NPU timeout");
-                }
-                core::hint::spin_loop();
-            }
-
-            // The device wrote the CQE into cq[cq_tail]; publish it.
-            let cq_tail = self.cq_tail.load(Ordering::Acquire);
-            self.cq_tail.store((cq_tail + 1) % self.depth, Ordering::Release);
+            // Completion is asynchronous: the tile IRQ handler publishes the
+            // CQE (CQ_PRODUCED) and wait_complete sleeps until then.
             return Ok(current_tail);
         }
 
@@ -156,6 +191,22 @@ impl CommandQueue {
 
     /// Poll for the next completed work item (CQE)
     pub fn poll_cqe(&mut self) -> Option<AeroTensorCQE> {
+        if AeroTensorDevice::is_hardware_present() {
+            // Heads/tails are free-running in hardware mode; the IRQ handlers
+            // publish CQEs through CQ_PRODUCED.
+            let produced = CQ_PRODUCED.load(Ordering::Acquire);
+            let head = self.cq_head.load(Ordering::Acquire);
+            if head == produced {
+                return None;
+            }
+            let cqe = self.cq[(head % self.depth) as usize];
+            if cqe.status != CQE_STATUS_PENDING {
+                self.cq_head.store(head + 1, Ordering::Release);
+                return Some(cqe);
+            }
+            return None;
+        }
+
         let current_head = self.cq_head.load(Ordering::Acquire);
         let current_tail = self.cq_tail.load(Ordering::Acquire);
 
@@ -176,6 +227,22 @@ impl CommandQueue {
 
     /// Check if completion queue has finished the specific token
     pub fn is_token_done(&self, token: u64) -> Option<AeroTensorCQE> {
+        if AeroTensorDevice::is_hardware_present() {
+            let produced = CQ_PRODUCED.load(Ordering::Acquire);
+            let head = self.cq_head.load(Ordering::Acquire);
+
+            let mut idx = head;
+            while idx != produced && idx.wrapping_sub(head) < self.depth {
+                let cqe = self.cq[(idx % self.depth) as usize];
+                if cqe.user_data == token && cqe.status != CQE_STATUS_PENDING {
+                    self.cq_head.store(idx + 1, Ordering::Release);
+                    return Some(cqe);
+                }
+                idx += 1;
+            }
+            return None;
+        }
+
         let current_head = self.cq_head.load(Ordering::Acquire);
         let current_tail = self.cq_tail.load(Ordering::Acquire);
 

@@ -20,6 +20,11 @@ pub const AEROTENSOR_DEVICE_MAGIC: u32 = 0x4154_4E31; // "ATN1"
 pub const TILE_STATUS_DONE: u32 = 1 << 0;
 pub const TILE_STATUS_ERROR: u32 = 1 << 1;
 
+// GIC interrupt IDs assigned to the tile IRQs on the QEMU virt machine
+// (platform-bus window starts at SPI 112, i.e. ID 144). On real G1 hardware
+// the tiles are wired to SPI 64..79 instead.
+pub const NPU_IRQ_BASE: usize = 144;
+
 // Opcodes supported by AeroTensor Accelerator
 pub const OP_NOP: u16 = 0;
 pub const OP_MATMUL: u16 = 1;

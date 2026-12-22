@@ -11,7 +11,7 @@ pub mod irq;
 pub mod coherency;
 
 pub use device::{AeroTensorCQE, AeroTensorDevice, AeroTensorSQE};
-pub use queue::CommandQueue;
+pub use queue::{CommandQueue, completion_irq_count};
 pub use tensor::{DataType, Tensor};
 pub use ops::{JobHandle, MatMul};
 pub use async_op::ComputeFuture;
