@@ -16,6 +16,12 @@ pub const REG_QUEUE_DEPTH: usize = 0x0110;
 pub const REG_DEVICE_MAGIC: usize = 0x0118;
 pub const AEROTENSOR_DEVICE_MAGIC: u32 = 0x4154_4E31; // "ATN1"
 pub const REG_HBU_BARRIER_EPOCH: usize = 0x0028;
+pub const REG_SMMU_ENABLE: usize = 0x0120;
+pub const REG_SMMU_TABLE: usize = 0x0128;
+pub const REG_SMMU_FAULT: usize = 0x0130;
+pub const REG_SMMU_IOVA_BASE: usize = 0x0138;
+pub const SMMU_TABLE_ENTRIES: usize = 1024;
+pub const SMMU_PAGE_SHIFT: usize = 21; // 2 MiB pages
 
 // Tile status bits.
 pub const TILE_STATUS_DONE: u32 = 1 << 0;
@@ -208,6 +214,28 @@ impl AeroTensorDevice {
         #[cfg(not(target_os = "none"))]
         {
             let _ = (sq_pa, cq_pa, depth);
+        }
+    }
+
+    /// Program the SMMUv3 translation table (2 MiB pages) and enable IOVA
+    /// translation for all device DMA. The table root is the only address the
+    /// guest must pass as a physical address, just as with real hardware.
+    pub unsafe fn enable_smmu(table_pa: u64, iova_base: u64) {
+        write_volatile((HBU_REG_BASE + REG_SMMU_IOVA_BASE) as *mut u64, iova_base);
+        write_volatile((HBU_REG_BASE + REG_SMMU_TABLE) as *mut u64, table_pa);
+        write_volatile((HBU_REG_BASE + REG_SMMU_FAULT) as *mut u32, 1);
+        write_volatile((HBU_REG_BASE + REG_SMMU_ENABLE) as *mut u32, 1);
+    }
+
+    /// Number of SMMU translation faults observed by the device.
+    pub fn smmu_faults() -> u32 {
+        #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+        {
+            unsafe { read_volatile((HBU_REG_BASE + REG_SMMU_FAULT) as *const u32) }
+        }
+        #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
+        {
+            0
         }
     }
 

@@ -17,6 +17,12 @@
  *     0x0110  QUEUE_DEPTH    (rw) ring size in entries
  *     0x0118  DEVICE_MAGIC   (ro) AEROTENSOR_DEVICE_MAGIC when the device exists
  *
+ *   SMMUv3 translation block (applied to SQ/CQ and all SQE buffers)
+ *     0x0120  SMMU_ENABLE    (rw) 1 = translate IOVA via the page table
+ *     0x0128  SMMU_TABLE     (rw) physical address of the 2 MiB page table
+ *     0x0130  SMMU_FAULT     (rw) translation fault count; w1 clears
+ *     0x0138  SMMU_IOVA_BASE (rw) base IOVA covered by the table
+ *
  *   Tile block (tile i at 0x100000 + i * 0x10000)
  *     0x0004  DOORBELL       (w)  sq_tail after storing a new SQE
  *     0x0008  STATUS         (r)  bit 0 = done, bit 1 = error;
@@ -49,8 +55,14 @@
 #define REG_CQ_BASE             0x0108
 #define REG_QUEUE_DEPTH         0x0110
 #define REG_DEVICE_MAGIC        0x0118
+#define REG_SMMU_ENABLE         0x0120
+#define REG_SMMU_TABLE          0x0128
+#define REG_SMMU_FAULT          0x0130
+#define REG_SMMU_IOVA_BASE      0x0138
 
 #define AEROTENSOR_DEVICE_MAGIC 0x41544E31u /* "ATN1" */
+#define SMMU_TABLE_ENTRIES      1024
+#define SMMU_PAGE_SHIFT         21          /* 2 MiB pages */
 
 #define TILE_BLOCK_BASE         0x100000
 #define TILE_BLOCK_STRIDE       0x10000
@@ -115,6 +127,11 @@ typedef struct {
     uint32_t cq_prod;        // free-running CQE count (index = cq_prod % depth)
     uint32_t tile_status[NUM_TILES];
     uint32_t tile_jobs[NUM_TILES]; // submitted jobs per tile
+
+    uint32_t smmu_enabled;
+    uint64_t smmu_table;
+    uint64_t smmu_iova_base;
+    uint32_t smmu_faults;
 } AeroTensorSoCState;
 
 // Drive the IRQ lines from irq_level_mask. The lines stay asserted until the
@@ -192,6 +209,36 @@ static uint16_t aerotensor_f32_to_f16(float f) {
     return (uint16_t)((sign << 15) | (exp << 10) | half_mant);
 }
 
+/* --- SMMUv3 address translation ----------------------------------------- */
+
+// Translate an IOVA (kernel virtual address) into a physical address using
+// the guest-provided 2 MiB page table. Returns false on any translation fault.
+static bool aerotensor_smmu_translate(AeroTensorSoCState *s, uint64_t iova,
+                                      uint64_t *pa) {
+    if (!s->smmu_enabled) {
+        *pa = iova;
+        return true;
+    }
+    if (iova < s->smmu_iova_base) {
+        s->smmu_faults++;
+        return false;
+    }
+    uint64_t idx = (iova - s->smmu_iova_base) >> SMMU_PAGE_SHIFT;
+    if (idx >= SMMU_TABLE_ENTRIES) {
+        s->smmu_faults++;
+        return false;
+    }
+    uint64_t desc = 0;
+    if (dma_memory_read(&address_space_memory,
+                        s->smmu_table + idx * sizeof(desc), &desc, sizeof(desc),
+                        MEMTXATTRS_UNSPECIFIED) != MEMTX_OK || !(desc & 1)) {
+        s->smmu_faults++;
+        return false;
+    }
+    *pa = (desc & ~0xFFFULL) | (iova & ((1ULL << SMMU_PAGE_SHIFT) - 1));
+    return true;
+}
+
 /* --- GEMM engine --------------------------------------------------------- */
 
 static uint32_t aerotensor_execute_matmul(const AeroTensorSQE *sqe) {
@@ -258,24 +305,41 @@ static void aerotensor_handle_doorbell(AeroTensorSoCState *s, int tile,
     AeroTensorCQE cqe = { 0 };
     uint32_t status = TILE_STATUS_ERROR;
 
-    if (!s->sq_base || !s->cq_base || s->queue_depth == 0) {
+    uint64_t sq_pa = 0, cq_pa = 0;
+    if (!s->sq_base || !s->cq_base || s->queue_depth == 0 ||
+        !aerotensor_smmu_translate(s, s->sq_base, &sq_pa) ||
+        !aerotensor_smmu_translate(s, s->cq_base, &cq_pa)) {
         qemu_log_mask(LOG_GUEST_ERROR,
-                      "aerotensor: doorbell before queue setup\n");
+                      "aerotensor: doorbell before queue setup or SMMU fault\n");
         s->tile_status[tile] = TILE_STATUS_ERROR | TILE_STATUS_DONE;
+        s->irq_level_mask |= (1u << tile);
+        aerotensor_update_irqs(s);
         return;
     }
 
     uint32_t idx = (sq_tail + s->queue_depth - 1) % s->queue_depth;
     if (dma_memory_read(&address_space_memory,
-                        s->sq_base + (uint64_t)idx * sizeof(sqe), &sqe,
+                        sq_pa + (uint64_t)idx * sizeof(sqe), &sqe,
                         sizeof(sqe), MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR, "aerotensor: bad SQE address\n");
         cqe.status = AXC_CQE_ERR_ALIGN;
     } else {
         cqe.user_data = sqe.user_data;
         if (sqe.opcode == AXC_OP_MATMUL) {
-            cqe.status = aerotensor_execute_matmul(&sqe);
-            cqe.cycle_count = MAX(16, 2 * sqe.m * sqe.n * sqe.k / 64);
+            // The SQE holds IOVAs; translate all three buffers before DMA.
+            uint64_t a_pa, b_pa, c_pa;
+            if (aerotensor_smmu_translate(s, sqe.src_a_pa, &a_pa) &&
+                aerotensor_smmu_translate(s, sqe.src_b_pa, &b_pa) &&
+                aerotensor_smmu_translate(s, sqe.dst_c_pa, &c_pa)) {
+                sqe.src_a_pa = a_pa;
+                sqe.src_b_pa = b_pa;
+                sqe.dst_c_pa = c_pa;
+                cqe.status = aerotensor_execute_matmul(&sqe);
+                cqe.cycle_count = MAX(16, 2 * sqe.m * sqe.n * sqe.k / 64);
+            } else {
+                qemu_log_mask(LOG_GUEST_ERROR, "aerotensor: SMMU fault on SQE buffer\n");
+                cqe.status = AXC_CQE_ERR_ALIGN;
+            }
         } else {
             cqe.status = AXC_CQE_SUCCESS;
             cqe.cycle_count = 1;
@@ -286,7 +350,7 @@ static void aerotensor_handle_doorbell(AeroTensorSoCState *s, int tile,
     }
 
     if (dma_memory_write(&address_space_memory,
-                         s->cq_base + (uint64_t)(s->cq_prod % s->queue_depth) *
+                         cq_pa + (uint64_t)(s->cq_prod % s->queue_depth) *
                          sizeof(cqe), &cqe, sizeof(cqe),
                          MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR, "aerotensor: bad CQE address\n");
@@ -335,6 +399,10 @@ static uint64_t aerotensor_read(void *opaque, hwaddr offset, unsigned size) {
         case REG_CQ_BASE:          return s->cq_base;
         case REG_QUEUE_DEPTH:      return s->queue_depth;
         case REG_DEVICE_MAGIC:     return AEROTENSOR_DEVICE_MAGIC;
+        case REG_SMMU_ENABLE:      return s->smmu_enabled;
+        case REG_SMMU_TABLE:       return s->smmu_table;
+        case REG_SMMU_FAULT:       return s->smmu_faults;
+        case REG_SMMU_IOVA_BASE:   return s->smmu_iova_base;
         default:                   return 0;
     }
 }
@@ -429,6 +497,20 @@ static void aerotensor_write(void *opaque, hwaddr offset, uint64_t value, unsign
         case REG_QUEUE_DEPTH:
             s->queue_depth = (uint32_t)value;
             break;
+        case REG_SMMU_ENABLE:
+            s->smmu_enabled = (uint32_t)value & 1;
+            break;
+        case REG_SMMU_TABLE:
+            s->smmu_table = value;
+            break;
+        case REG_SMMU_FAULT:
+            if (value & 1) {
+                s->smmu_faults = 0;
+            }
+            break;
+        case REG_SMMU_IOVA_BASE:
+            s->smmu_iova_base = value;
+            break;
         default:
             qemu_log_mask(LOG_GUEST_ERROR,
                           "aerotensor-soc: write offset=0x%" HWADDR_PRIx
@@ -442,6 +524,7 @@ static const MemoryRegionOps aerotensor_ops = {
     .write = aerotensor_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 8 },
 };
 
 static void aerotensor_soc_init(Object *obj) {

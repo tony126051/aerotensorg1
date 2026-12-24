@@ -47,6 +47,13 @@ pub extern "C" fn main() {
         run_gemm_demo();
     }
 
+    if axcompute::hardware_active() {
+        axstd::println!(
+            "[AI-OS] SMMU: enabled, faults={}",
+            axcompute::AeroTensorDevice::smmu_faults()
+        );
+    }
+
     uart_log("\n[SUCCESS] AI GEMM Demo Completed Successfully!\n");
     uart_log("==================================================\n");
     // Returning from main lets ArceOS shut the machine down cleanly.

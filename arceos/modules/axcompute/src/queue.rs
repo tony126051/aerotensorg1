@@ -3,7 +3,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::device::{
     AeroTensorCQE, AeroTensorSQE, AeroTensorDevice, CQE_STATUS_PENDING, CQE_STATUS_SUCCESS,
-    FLAG_RELU, NPU_IRQ_BASE, OP_MATMUL, OP_NOP, TILE_STATUS_DONE, TILE_STATUS_ERROR,
+    FLAG_RELU, NPU_IRQ_BASE, OP_MATMUL, OP_NOP, SMMU_PAGE_SHIFT, SMMU_TABLE_ENTRIES,
+    TILE_STATUS_DONE, TILE_STATUS_ERROR,
 };
 
 pub const DEFAULT_QUEUE_DEPTH: usize = 64;
@@ -55,6 +56,27 @@ fn ensure_npu_irqs() {
     }
 }
 
+#[repr(C, align(4096))]
+struct SmmuTable([u64; SMMU_TABLE_ENTRIES]);
+
+/// 2 MiB identity page table for the NPU SMMU (IOVA = VA - PHYS_VIRT_OFFSET
+/// mapped to the same physical page, valid bit = 1).
+static SMMU_TABLE: SmmuTable = SmmuTable([0; SMMU_TABLE_ENTRIES]);
+
+fn init_smmu() {
+    unsafe {
+        let ptr = core::ptr::addr_of!(SMMU_TABLE) as *mut u64;
+        for i in 0..SMMU_TABLE_ENTRIES {
+            ptr.add(i).write_volatile(((i as u64) << SMMU_PAGE_SHIFT) | 1);
+        }
+        // The guest only converts the SMMU root table address itself; all DMA
+        // buffers and SQ/CQ addresses remain IOVAs translated by the device.
+        let pv = axhal::mem::phys_to_virt(axhal::mem::pa!(0x4000_0000usize)).as_usize();
+        let iova_base = (pv - 0x4000_0000) as u64;
+        AeroTensorDevice::enable_smmu(AeroTensorDevice::to_phys(ptr as usize), iova_base);
+    }
+}
+
 /// Number of completion interrupts handled so far.
 pub fn completion_irq_count() -> u32 {
     CQ_PRODUCED.load(Ordering::Acquire)
@@ -100,19 +122,17 @@ impl CommandQueue {
         if hardware {
             if !self.hw_ready {
                 unsafe {
+                    init_smmu();
                     AeroTensorDevice::program_queue(
-                        AeroTensorDevice::to_phys(self.sq.as_ptr() as usize),
-                        AeroTensorDevice::to_phys(self.cq.as_ptr() as usize),
+                        self.sq.as_ptr() as usize as u64,
+                        self.cq.as_ptr() as usize as u64,
                         self.depth,
                     );
                 }
                 self.hw_ready = true;
                 ensure_npu_irqs();
             }
-            // The device performs DMA and works on physical addresses.
-            sqe.src_a_pa = AeroTensorDevice::to_phys(sqe.src_a_pa as usize);
-            sqe.src_b_pa = AeroTensorDevice::to_phys(sqe.src_b_pa as usize);
-            sqe.dst_c_pa = AeroTensorDevice::to_phys(sqe.dst_c_pa as usize);
+            // SQE buffers are IOVAs; the device translates them via its SMMU.
         }
 
         self.sq[current_tail as usize] = sqe;
@@ -124,6 +144,7 @@ impl CommandQueue {
         }
 
         if hardware {
+            assert_eq!(AeroTensorDevice::smmu_faults(), 0, "SMMU translation fault");
             // Completion is asynchronous: the tile IRQ handler publishes the
             // CQE (CQ_PRODUCED) and wait_complete sleeps until then.
             return Ok(current_tail);
