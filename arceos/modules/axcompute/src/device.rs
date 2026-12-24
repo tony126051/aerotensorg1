@@ -15,6 +15,7 @@ pub const REG_CQ_BASE: usize = 0x0108;
 pub const REG_QUEUE_DEPTH: usize = 0x0110;
 pub const REG_DEVICE_MAGIC: usize = 0x0118;
 pub const AEROTENSOR_DEVICE_MAGIC: u32 = 0x4154_4E31; // "ATN1"
+pub const REG_HBU_BARRIER_EPOCH: usize = 0x0028;
 
 // Tile status bits.
 pub const TILE_STATUS_DONE: u32 = 1 << 0;
@@ -214,5 +215,32 @@ impl AeroTensorDevice {
     /// device uses for DMA.
     pub fn to_phys(addr: usize) -> u64 {
         axhal::mem::virt_to_phys(axhal::mem::VirtAddr::from(addr)).as_usize() as u64
+    }
+
+    /// Trigger an HBU arrive pulse for `tile_id` and wait for the barrier to
+    /// release. Returns the number of barriers completed by the device.
+    pub unsafe fn barrier_arrive(tile_id: u8, total_nodes: u8) -> u32 {
+        let cfg = (HBU_REG_BASE + 0x0000) as *mut u32;
+        let pulse = (HBU_REG_BASE + 0x0004) as *mut u32;
+        let status = (HBU_REG_BASE + 0x0008) as *const u32;
+        let epoch = (HBU_REG_BASE + REG_HBU_BARRIER_EPOCH) as *const u32;
+        let clear = (HBU_REG_BASE + REG_HBU_BARRIER_EPOCH) as *mut u32;
+
+        let start_epoch = read_volatile(epoch);
+        write_volatile(cfg, total_nodes as u32);
+        write_volatile(pulse, tile_id as u32);
+
+        // Wait until this tile arrives or the barrier releases. The reduction
+        // clears status_mask, so the epoch is the authoritative completion.
+        while (read_volatile(status) & (1u32 << tile_id)) == 0 &&
+              read_volatile(epoch) == start_epoch
+        {
+            core::hint::spin_loop();
+        }
+        // Barrier IRQ is level-triggered; reading status acknowledges it.
+        let _ = read_volatile(status);
+        let completed = read_volatile(epoch);
+        write_volatile(clear, 1);
+        completed
     }
 }

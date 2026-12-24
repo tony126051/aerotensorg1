@@ -11,6 +11,7 @@
  *     0x0010  REDUCE_CMD      (rw) bit 30 = done, bit 31 = start manually
  *     0x0018  REDUCE_SRC_PA   (rw)
  *     0x0020  REDUCE_LEN      (rw)
+ *     0x0028  BARRIER_EPOCH   (rw) barrier completion count; w1 clears done
  *     0x0100  SQ_BASE         (rw) submission queue physical address
  *     0x0108  CQ_BASE         (rw) completion queue physical address
  *     0x0110  QUEUE_DEPTH    (rw) ring size in entries
@@ -42,6 +43,7 @@
 #define REG_HBU_REDUCE_CMD      0x0010
 #define REG_HBU_REDUCE_SRC_PA   0x0018
 #define REG_HBU_REDUCE_LEN      0x0020
+#define REG_HBU_BARRIER_EPOCH   0x0028
 
 #define REG_SQ_BASE             0x0100
 #define REG_CQ_BASE             0x0108
@@ -105,12 +107,14 @@ typedef struct {
     uint64_t reduce_src_pa;
     uint64_t reduce_len;
     uint32_t irq_level_mask; // tiles whose IRQ line is asserted
+    uint32_t barrier_epoch;  // number of completed HBU barriers
 
     uint64_t sq_base;
     uint64_t cq_base;
     uint32_t queue_depth;
-    uint32_t cq_prod;        // CQEs produced (index into the ring is cq_prod % depth)
+    uint32_t cq_prod;        // free-running CQE count (index = cq_prod % depth)
     uint32_t tile_status[NUM_TILES];
+    uint32_t tile_jobs[NUM_TILES]; // submitted jobs per tile
 } AeroTensorSoCState;
 
 // Drive the IRQ lines from irq_level_mask. The lines stay asserted until the
@@ -287,7 +291,8 @@ static void aerotensor_handle_doorbell(AeroTensorSoCState *s, int tile,
                          MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR, "aerotensor: bad CQE address\n");
     }
-    s->cq_prod = (s->cq_prod + 1) % s->queue_depth;
+    s->cq_prod++;
+    s->tile_jobs[tile]++;
     s->tile_status[tile] = status;
 
     // Notify the guest that a CQE is available; reading STATUS acknowledges.
@@ -325,6 +330,7 @@ static uint64_t aerotensor_read(void *opaque, hwaddr offset, unsigned size) {
         case REG_HBU_REDUCE_CMD:    return s->reduce_cmd;
         case REG_HBU_REDUCE_SRC_PA: return s->reduce_src_pa;
         case REG_HBU_REDUCE_LEN:    return s->reduce_len;
+        case REG_HBU_BARRIER_EPOCH: return s->barrier_epoch;
         case REG_SQ_BASE:          return s->sq_base;
         case REG_CQ_BASE:          return s->cq_base;
         case REG_QUEUE_DEPTH:      return s->queue_depth;
@@ -351,6 +357,13 @@ static void aerotensor_execute_hardware_reduction(AeroTensorSoCState *s) {
 
     s->reduce_cmd |= (1 << 30); // 標記硬體 Reduction 完成 (Bit 30)
     s->status_mask = 0;         // 清空屏障遮罩
+    s->barrier_epoch++;
+
+    // Notify every participating tile that the barrier has released; the
+    // guest acknowledges by reading STATUS_MASK.
+    uint8_t total_nodes = s->group_cfg & 0xFF;
+    s->irq_level_mask |= ((1u << total_nodes) - 1);
+    aerotensor_update_irqs(s);
 }
 
 static void aerotensor_write(void *opaque, hwaddr offset, uint64_t value, unsigned size) {
@@ -400,6 +413,12 @@ static void aerotensor_write(void *opaque, hwaddr offset, uint64_t value, unsign
             break;
         case REG_HBU_REDUCE_LEN:
             s->reduce_len = value;
+            break;
+        case REG_HBU_BARRIER_EPOCH:
+            // Writing 1 clears the barrier completion condition.
+            if (value & 1) {
+                s->reduce_cmd &= ~(1u << 30);
+            }
             break;
         case REG_SQ_BASE:
             s->sq_base = value;
